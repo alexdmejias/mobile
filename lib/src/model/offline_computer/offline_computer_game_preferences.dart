@@ -1,4 +1,5 @@
 import 'package:dartchess/dartchess.dart';
+import 'package:fast_immutable_collections/fast_immutable_collections.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:lichess_mobile/src/model/common/chess.dart';
@@ -74,7 +75,36 @@ class OfflineComputerGamePreferences()
   Future<void> toggleBlindfoldMode() {
     return save(state.copyWith(blindfoldMode: !state.blindfoldMode));
   }
+
+  Future<void> setThinkTimeSeconds(int seconds) {
+    return save(state.copyWith(thinkTimeSeconds: seconds));
+  }
+
+  Future<void> toggleChecklistEnabled() {
+    return save(state.copyWith(checklistEnabled: !state.checklistEnabled));
+  }
+
+  Future<void> setChecklist(IList<String> checklist) {
+    return save(state.copyWith(checklist: checklist));
+  }
+
+  Future<void> togglePauseClockWhileExploring() {
+    return save(state.copyWith(pauseClockWhileExploring: !state.pauseClockWhileExploring));
+  }
 }
+
+/// The think times, in seconds, the player can choose to wait before each of their moves.
+///
+/// Zero means no wait.
+const kThinkTimeChoices = [0, 5, 10, 15, 20, 30, 45, 60];
+
+/// The checklist a player starts with, to edit into their own.
+const kDefaultChecklist = IListConst<String>([
+  "What does my opponent's last move threaten?",
+  'Checks, captures and threats, for both sides',
+  'Are any of my pieces undefended?',
+  "After my move, what is my opponent's best reply?",
+]);
 
 /// Represents the player's color choice for offline computer games.
 enum SideChoice() {
@@ -120,6 +150,18 @@ sealed class const OfflineComputerGamePrefs._()
     @Default(false) bool hideBestMove,
     @Default(false) bool hideEvaluation,
     @Default(false) bool blindfoldMode,
+
+    /// How long the board stays locked at the start of each of the player's turns.
+    @Default(0) int thinkTimeSeconds,
+
+    /// Whether the player has to tick off [checklist] before each of their moves.
+    @Default(false) bool checklistEnabled,
+
+    /// The things to check before moving, gone through one at a time.
+    @Default(kDefaultChecklist) IList<String> checklist,
+
+    /// Whether the clock stops while the player explores lines on the board.
+    @Default(false) bool pauseClockWhileExploring,
   }) = _OfflineComputerGamePrefs;
 
   static const defaults = OfflineComputerGamePrefs(

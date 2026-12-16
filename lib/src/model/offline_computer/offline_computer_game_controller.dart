@@ -36,6 +36,7 @@ import 'package:lichess_mobile/src/model/game/offline_computer_game.dart';
 import 'package:lichess_mobile/src/model/game/player.dart';
 import 'package:lichess_mobile/src/model/offline_computer/computer_analysis.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_clock.dart';
+import 'package:lichess_mobile/src/model/offline_computer/offline_computer_game_preferences.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_game_storage.dart';
 import 'package:lichess_mobile/src/model/settings/board_preferences.dart';
 import 'package:lichess_mobile/src/network/socket.dart';
@@ -109,6 +110,12 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
   ProviderSubscription<EngineOpponent>? _opponentSubscription;
   OpponentSpec? _opponentSpec;
 
+  /// Counts down the think time of the pre-move gate, one second at a time.
+  Timer? _thinkTimer;
+
+  /// Whether entering explore mode stopped the clock, and so leaving it has to start it again.
+  bool _exploreStoppedClock = false;
+
   /// Stops whatever the engines are doing for this game: the opponent's search, and any hint or
   /// move evaluation in flight.
   void _stopThinking() {
@@ -173,6 +180,8 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
 
   void resumeClock() {
     if (!ref.mounted) return;
+    // Explore mode holds the clock for as long as it lasts, coming back to the app included.
+    if (state.isExploring && _exploreStoppedClock) return;
     final clock = ref.read(offlineComputerClockProvider);
     if (clock.timeIncrement.isInfinite || clock.flagSide != null) return;
     if (!state.game.playable || state.game.steps.length <= 1) return;
@@ -233,6 +242,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
       if (previous == null && flagSide != null) _onFlag(flagSide);
     });
     ref.onDispose(() {
+      _thinkTimer?.cancel();
       _socketSubscription?.cancel();
       _analyser.dispose();
       _evaluatorSubscription?.close();
@@ -255,6 +265,8 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
     TimeIncrement timeIncrement = const TimeIncrement.infinite(),
   }) {
     _analyser.clear();
+    _thinkTimer?.cancel();
+    _exploreStoppedClock = false;
     // Practice mode has no clock: thinking about the feedback it gives is the point of it, and a
     // move there waits on an evaluation the player did not ask for.
     final effectiveTimeIncrement = practiceMode ? const TimeIncrement.infinite() : timeIncrement;
@@ -272,14 +284,17 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
 
     if (state.turn != playerSide) {
       _playEngineMove();
-    } else if (casual || practiceMode) {
-      _analyseCurrentPosition();
+    } else {
+      _startPreMoveGate();
+      if (casual || practiceMode) _analyseCurrentPosition();
     }
   }
 
   /// Load a game from storage.
   void loadGame(SavedOfflineComputerGame savedGame) {
     _analyser.clear();
+    _thinkTimer?.cancel();
+    _exploreStoppedClock = false;
     final game = savedGame.game;
     state = OfflineComputerGameState(game: game, stepCursor: game.steps.length - 1);
     _clock.setupClock(
@@ -288,15 +303,25 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
       blackTimeLeft: savedGame.blackTimeLeft,
     );
 
-    if (game.playable && state.turn == game.playerSide && (game.casual || game.practiceMode)) {
-      _analyseCurrentPosition();
+    if (game.playable && state.turn == game.playerSide) {
+      _startPreMoveGate();
+      if (game.casual || game.practiceMode) _analyseCurrentPosition();
     } else if (game.playable && state.turn != game.playerSide) {
       _playEngineMove();
     }
   }
 
+  /// Plays [move] on the board: in the game, or in the line being explored when in explore mode.
   void makeMove(Move move) {
+    if (state.isExploring) {
+      _exploreMove(move);
+      return;
+    }
+
     if (state.isEngineThinking || state.isEvaluatingMove || !state.game.playable) return;
+    if (state.isMoveGated) return;
+
+    _clearPreMoveGate();
 
     if (state.game.practiceMode) {
       _makeMoveWithEvaluation(move);
@@ -655,6 +680,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
 
       if (state.game.playable) {
         _applyMove(move!);
+        if (state.game.playable) _startPreMoveGate();
         // After engine move, precompute hints for player's turn (in casual or practice mode)
         // Wait for the engine move animation to complete before computing hints to avoid stuttering.
         if (state.game.playable && (state.game.casual || state.game.practiceMode)) {
@@ -692,6 +718,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
 
   void resign() {
     if (!state.game.resignable) return;
+    _endTraining();
     _clock.pause();
     state = state.copyWith(
       game: state.game.copyWith(status: GameStatus.resign, winner: state.game.playerSide.opposite),
@@ -702,6 +729,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
   /// Ends the game on time, [side] having run out of it.
   void _onFlag(Side side) {
     if (!state.game.playable) return;
+    _endTraining();
     _stopThinking();
     _clock.pause();
     state = state.copyWith(
@@ -713,6 +741,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
   /// Claim a draw due to threefold repetition.
   void claimThreefoldDraw() {
     if (!state.game.playable || state.game.isThreefoldRepetition != true) return;
+    _endTraining();
     _stopThinking();
     _clock.pause();
     state = state.copyWith(
@@ -724,8 +753,11 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
   void takeback() {
     if (!state.canTakeback) return;
     if (!state.game.casual && !state.game.practiceMode) return;
+    // In explore mode, going back is undoing a move of the line instead: see [exploreUndo].
+    if (state.isExploring) return;
 
     _stopThinking();
+    _clearPreMoveGate();
 
     int stepsToRemove = 1;
     if (state.game.steps.length > 2 && state.turn == state.game.playerSide) {
@@ -751,8 +783,9 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
 
     if (state.turn != state.game.playerSide && state.game.playable) {
       _playEngineMove();
-    } else if (state.game.playable && (state.game.casual || state.game.practiceMode)) {
-      _analyseCurrentPosition();
+    } else if (state.game.playable) {
+      _startPreMoveGate();
+      if (state.game.casual || state.game.practiceMode) _analyseCurrentPosition();
     }
   }
 
@@ -773,6 +806,7 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
   /// Hints are precomputed when it's the player's turn (in casual or practice mode).
   /// This method just cycles through the available hints.
   void hint() {
+    if (state.isExploring) return;
     if (!state.game.casual && !state.game.practiceMode) return;
     if (!state.game.playable || state.isEngineThinking || state.isLoadingHint) return;
     if (state.turn != state.game.playerSide) return;
@@ -840,6 +874,137 @@ class OfflineComputerGameController() extends Notifier<OfflineComputerGameState>
     }
   }
 
+  // Pre-move gate
+
+  /// Starts the pre-move gate of the player's turn: the board takes no move until the think time
+  /// has run out and every item of the checklist has been ticked off.
+  ///
+  /// The settings are read here, once per turn, so a change to them applies from the next turn.
+  void _startPreMoveGate() {
+    _thinkTimer?.cancel();
+    final prefs = ref.read(offlineComputerGamePreferencesProvider);
+    state = state.copyWith(
+      thinkSecondsLeft: prefs.thinkTimeSeconds,
+      checklist: prefs.checklistEnabled ? prefs.checklist : const IList<String>.empty(),
+      checklistDone: 0,
+    );
+    _runThinkTimer();
+  }
+
+  void _runThinkTimer() {
+    _thinkTimer?.cancel();
+    if (state.thinkSecondsLeft <= 0) return;
+    _thinkTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!ref.mounted) {
+        timer.cancel();
+        return;
+      }
+      final secondsLeft = max(0, state.thinkSecondsLeft - 1);
+      state = state.copyWith(thinkSecondsLeft: secondsLeft);
+      if (secondsLeft == 0) timer.cancel();
+    });
+  }
+
+  void _clearPreMoveGate() {
+    _thinkTimer?.cancel();
+    if (state.thinkSecondsLeft == 0 && state.checklist.isEmpty) return;
+    state = state.copyWith(
+      thinkSecondsLeft: 0,
+      checklist: const IList<String>.empty(),
+      checklistDone: 0,
+    );
+  }
+
+  /// Ticks off the checklist item the player is on, moving them to the next one.
+  void tickChecklistItem() {
+    if (!state.isChecklistPending) return;
+    state = state.copyWith(checklistDone: state.checklistDone + 1);
+  }
+
+  /// Holds the think time while the player is away from the game.
+  void suspendThinkTimer() {
+    if (!ref.mounted) return;
+    _thinkTimer?.cancel();
+  }
+
+  void resumeThinkTimer() {
+    if (!ref.mounted) return;
+    _runThinkTimer();
+  }
+
+  // Explore mode
+
+  /// Enters or leaves explore mode.
+  ///
+  /// Entering it remembers the position on the board; the player then moves both sides in a line
+  /// of their own, which never touches the game. Leaving it drops the line, and the board is back
+  /// to the game as it was.
+  void toggleExplore() {
+    if (state.isExploring) {
+      _exitExplore();
+    } else {
+      _enterExplore();
+    }
+  }
+
+  void _enterExplore() {
+    if (!state.canExplore) return;
+    state = state.copyWith(
+      explorePositions: IList([state.currentPosition]),
+      exploreMoves: const IList<SanMove>.empty(),
+      hintMove: null,
+      showingSuggestedMove: null,
+    );
+    final clockRunning = ref.read(offlineComputerClockProvider).activeClock != null;
+    if (clockRunning && ref.read(offlineComputerGamePreferencesProvider).pauseClockWhileExploring) {
+      _clock.pause();
+      _exploreStoppedClock = true;
+    }
+  }
+
+  void _exitExplore() {
+    if (!state.isExploring) return;
+    _dropExplore();
+    if (_exploreStoppedClock) {
+      _exploreStoppedClock = false;
+      resumeClock();
+    }
+  }
+
+  void _dropExplore() {
+    if (!state.isExploring) return;
+    state = state.copyWith(
+      explorePositions: const IList<Position>.empty(),
+      exploreMoves: const IList<SanMove>.empty(),
+    );
+  }
+
+  /// Ends the gate and explore mode, when the game is over.
+  void _endTraining() {
+    _clearPreMoveGate();
+    _dropExplore();
+    _exploreStoppedClock = false;
+  }
+
+  void _exploreMove(Move move) {
+    final (newPos, newSan) = state.explorePositions.last.makeSan(Move.parse(move.uci)!);
+    final sanMove = SanMove(newSan, move);
+    state = state.copyWith(
+      explorePositions: state.explorePositions.add(newPos),
+      exploreMoves: state.exploreMoves.add(sanMove),
+    );
+    _moveFeedback(sanMove);
+  }
+
+  /// Takes back the last move of the line being explored.
+  void exploreUndo() {
+    if (state.exploreMoves.isEmpty) return;
+    state = state.copyWith(
+      explorePositions: state.explorePositions.removeLast(),
+      exploreMoves: state.exploreMoves.removeLast(),
+    );
+  }
+
   void _moveFeedback(SanMove sanMove) {
     final isCheck = sanMove.san.contains('+');
     if (sanMove.san.contains('x')) {
@@ -888,6 +1053,23 @@ sealed class const OfflineComputerGameState._() with _$OfflineComputerGameState 
 
     /// The suggested move to show on the board (when user taps on "Best was X" in practice mode).
     @Default(null) NormalMove? showingSuggestedMove,
+
+    /// The seconds the player still has to wait before the board takes their move.
+    @Default(0) int thinkSecondsLeft,
+
+    /// The checklist the player goes through before moving, taken from the settings when their turn
+    /// started. Empty when the checklist is off.
+    @Default(IList<String>.empty()) IList<String> checklist,
+
+    /// How many items of [checklist] the player has ticked off this turn, in order.
+    @Default(0) int checklistDone,
+
+    /// The positions of the line being explored, starting with the one explore mode was entered
+    /// from. Empty when not exploring.
+    @Default(IList<Position>.empty()) IList<Position> explorePositions,
+
+    /// The moves of the line being explored, one fewer than [explorePositions].
+    @Default(IList<SanMove>.empty()) IList<SanMove> exploreMoves,
   }) = _OfflineComputerGameState;
 
   factory initial({
@@ -978,6 +1160,29 @@ sealed class const OfflineComputerGameState._() with _$OfflineComputerGameState 
   /// Player can take back if it's their turn and there are moves to take back.
   bool get canTakeback =>
       game.playable && game.steps.length > 1 && !isEngineThinking && !isEvaluatingMove;
+
+  /// Whether the player still has checklist items to tick off before moving.
+  bool get isChecklistPending => checklistDone < checklist.length;
+
+  /// The checklist item the player is on, if any is left.
+  String? get currentChecklistItem => isChecklistPending ? checklist[checklistDone] : null;
+
+  /// Whether the pre-move gate still holds the player's move back.
+  bool get isMoveGated => thinkSecondsLeft > 0 || isChecklistPending;
+
+  /// Whether the player is exploring a line of their own on the board.
+  bool get isExploring => explorePositions.isNotEmpty;
+
+  /// The position on the board in explore mode.
+  Position? get explorePosition => explorePositions.lastOrNull;
+
+  /// Whether explore mode can be entered: neither engine is busy, and the game is either waiting
+  /// for the player's move or over.
+  bool get canExplore =>
+      !isExploring &&
+      !isEngineThinking &&
+      !isEvaluatingMove &&
+      (game.finished || (game.playable && game.steps.last.position.turn == game.playerSide));
 
   /// The square to highlight for the current hint.
   Square? get hintSquare {

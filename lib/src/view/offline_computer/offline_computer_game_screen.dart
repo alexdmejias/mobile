@@ -15,12 +15,14 @@ import 'package:lichess_mobile/src/model/engine/practice_comment.dart';
 import 'package:lichess_mobile/src/model/game/game_board_params.dart';
 import 'package:lichess_mobile/src/model/game/offline_computer_game.dart';
 import 'package:lichess_mobile/src/model/lobby/game_setup_preferences.dart';
+import 'package:lichess_mobile/src/model/offline_computer/explore_material.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_clock.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_game_controller.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_game_preferences.dart';
 import 'package:lichess_mobile/src/model/offline_computer/offline_computer_game_storage.dart';
 import 'package:lichess_mobile/src/model/settings/board_preferences.dart';
 import 'package:lichess_mobile/src/styles/lichess_colors.dart';
+import 'package:lichess_mobile/src/styles/lichess_icons.dart';
 import 'package:lichess_mobile/src/styles/styles.dart';
 import 'package:lichess_mobile/src/utils/chessboard.dart';
 import 'package:lichess_mobile/src/utils/focus_detector.dart';
@@ -223,6 +225,14 @@ class _BodyState() extends ConsumerState<_Body> {
     final blindfoldMode = ref.watch(
       offlineComputerGamePreferencesProvider.select((p) => p.blindfoldMode),
     );
+    // The bottom table makes room for the training card for the whole game, so that the board does
+    // not jump each time the card comes and goes.
+    final usesPreMoveGate = ref.watch(
+      offlineComputerGamePreferencesProvider.select(
+        (p) => p.thinkTimeSeconds > 0 || p.checklistEnabled,
+      ),
+    );
+    final explorePosition = gameState.explorePosition;
 
     return WakelockWidget(
       child: PopScope(
@@ -235,10 +245,12 @@ class _BodyState() extends ConsumerState<_Body> {
           onFocusLost: () {
             controller.suspendAnalysis();
             controller.suspendClock();
+            controller.suspendThinkTimer();
           },
           onFocusRegained: () {
             controller.resumeAnalysis();
             controller.resumeClock();
+            controller.resumeThinkTimer();
           },
           child: Column(
             children: [
@@ -249,32 +261,43 @@ class _BodyState() extends ConsumerState<_Body> {
                     topTable: _Player(side: isBoardFlipped ? orientation : orientation.opposite),
                     bottomTable: _Player(side: isBoardFlipped ? orientation.opposite : orientation),
                     topTableFlex: 1,
-                    bottomTableFlex: gameState.game.practiceMode ? 2 : 1,
+                    bottomTableFlex:
+                        gameState.game.practiceMode || usesPreMoveGate || gameState.isExploring
+                        ? 2
+                        : 1,
                     orientation: variantBoardOrientation(
                       variant: gameState.game.meta.variant,
                       youAre: orientation,
                       isBoardTurned: isBoardFlipped,
                     ),
-                    explosionSquares: gameState.stepCursor > 0
+                    explosionSquares: explorePosition == null && gameState.stepCursor > 0
                         ? atomicExplosionSquares(
                             gameState.game.stepAt(gameState.stepCursor - 1).position,
                             gameState.lastMove,
                           )
                         : null,
-                    shapes: _buildBoardShapes(gameState, boardColorScheme),
+                    shapes: explorePosition == null
+                        ? _buildBoardShapes(gameState, boardColorScheme)
+                        : null,
                     boardSettingsOverrides: BoardSettingsOverrides(
                       enablePremoves: false,
                       blindfoldMode: blindfoldMode,
                     ),
                     boardParams: GameBoardParams.interactive(
                       variant: gameState.game.meta.variant,
-                      position: gameState.currentPosition,
-                      playerSide: gameState.game.finished
+                      // In explore mode the board shows the line being explored, and either side
+                      // can move in it.
+                      position: explorePosition ?? gameState.currentPosition,
+                      playerSide: explorePosition != null
+                          ? PlayerSide.both
+                          : gameState.game.finished
                           ? PlayerSide.none
-                          : isPlayerTurn && !gameState.isEvaluatingMove
+                          : isPlayerTurn && !gameState.isEvaluatingMove && !gameState.isMoveGated
                           ? (orientation == Side.white ? PlayerSide.white : PlayerSide.black)
                           : PlayerSide.none,
-                      lastMove: gameState.lastMove,
+                      lastMove: explorePosition != null
+                          ? (gameState.exploreMoves.lastOrNull?.move ?? gameState.lastMove)
+                          : gameState.lastMove,
                       onMove: (move, {viaDragAndDrop}) {
                         ref.read(offlineComputerGameControllerProvider.notifier).makeMove(move);
                       },
@@ -346,6 +369,8 @@ class const _BottomBar({required final VoidCallback onNewGame}) extends Consumer
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final gameState = ref.watch(offlineComputerGameControllerProvider);
+    final controller = ref.read(offlineComputerGameControllerProvider.notifier);
+    final isExploring = gameState.isExploring;
 
     return BottomBar(
       cupertinoGlass: true,
@@ -360,20 +385,32 @@ class const _BottomBar({required final VoidCallback onNewGame}) extends Consumer
           onTap: gameState.game.resignable ? () => _showResignDialog(context, ref) : null,
           icon: CupertinoIcons.flag,
         ),
-        BottomBarButton(
-          label: context.l10n.takeback,
-          onTap: gameState.canTakeback && (gameState.game.casual || gameState.game.practiceMode)
-              ? () => ref.read(offlineComputerGameControllerProvider.notifier).takeback()
-              : null,
-          icon: CupertinoIcons.arrow_uturn_left,
-        ),
+        // In explore mode, going back undoes a move of the line being explored, not of the game.
+        if (isExploring)
+          BottomBarButton(
+            label: 'Undo',
+            onTap: gameState.exploreMoves.isNotEmpty ? controller.exploreUndo : null,
+            icon: CupertinoIcons.arrow_uturn_left,
+          )
+        else
+          BottomBarButton(
+            label: context.l10n.takeback,
+            onTap: gameState.canTakeback && (gameState.game.casual || gameState.game.practiceMode)
+                ? controller.takeback
+                : null,
+            icon: CupertinoIcons.arrow_uturn_left,
+          ),
         BottomBarButton(
           label: context.l10n.getAHint,
-          onTap: _canGetHint(gameState)
-              ? () => ref.read(offlineComputerGameControllerProvider.notifier).hint()
-              : null,
+          onTap: !isExploring && _canGetHint(gameState) ? controller.hint : null,
           icon: CupertinoIcons.lightbulb,
           highlighted: gameState.hintSquare != null,
+        ),
+        BottomBarButton(
+          label: 'Explore',
+          onTap: isExploring || gameState.canExplore ? controller.toggleExplore : null,
+          icon: Icons.explore_outlined,
+          highlighted: isExploring,
         ),
       ],
     );
@@ -523,27 +560,36 @@ class const _Player({required final Side side}) extends ConsumerWidget {
         ? context.l10n.yourTurn
         : null;
 
+    final showTrainingCard =
+        gameState.isExploring || (gameState.isMoveGated && !gameState.finished);
+
     return Column(
       crossAxisAlignment: .stretch,
       mainAxisAlignment: .center,
       mainAxisSize: .min,
       children: [
         if (game.practiceMode) ...[
-          Padding(
-            padding: isShortScreen
-                ? const EdgeInsets.only(bottom: 4.0)
-                : const EdgeInsets.only(bottom: 8),
-            child: Text(
-              practiceStatusLabel ?? '',
-              style: TextStyle(
-                fontSize: isShortScreen ? 11 : null,
-                fontStyle: FontStyle.italic,
-                color: textShade(context, 0.8),
-                height: isShortScreen ? 1.0 : null,
+          // The training card takes the place of the status line, as room under the board is short.
+          if (!showTrainingCard)
+            Padding(
+              padding: isShortScreen
+                  ? const EdgeInsets.only(bottom: 4.0)
+                  : const EdgeInsets.only(bottom: 8),
+              child: Text(
+                practiceStatusLabel ?? '',
+                style: TextStyle(
+                  fontSize: isShortScreen ? 11 : null,
+                  fontStyle: FontStyle.italic,
+                  color: textShade(context, 0.8),
+                  height: isShortScreen ? 1.0 : null,
+                ),
               ),
             ),
-          ),
           _PracticeCommentCard(gameState: gameState),
+          SizedBox(height: isShortScreen ? 4.0 : 8.0),
+        ],
+        if (showTrainingCard) ...[
+          _TrainingCard(gameState: gameState),
           SizedBox(height: isShortScreen ? 4.0 : 8.0),
         ],
         Row(
@@ -735,6 +781,193 @@ class _PracticeCommentCardState() extends ConsumerState<_PracticeCommentCard> {
       ),
     );
   }
+}
+
+/// The pre-move gate and explore mode, under the board: the checklist item to tick off and the
+/// think time left, or what the line being explored wins and loses.
+class const _TrainingCard({required final OfflineComputerGameState gameState})
+    extends ConsumerWidget {
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isShortScreen = isShortVerticalScreen(context);
+    final secondaryStyle = TextStyle(fontSize: 12, color: textShade(context, 0.6));
+    final countdown = gameState.thinkSecondsLeft > 0
+        ? Padding(
+            padding: const EdgeInsets.only(left: 8, right: 8),
+            child: Text(
+              '${gameState.thinkSecondsLeft}s',
+              style: TextStyle(fontWeight: FontWeight.w600, color: textShade(context, 0.8)),
+            ),
+          )
+        : null;
+
+    final Widget content;
+    if (gameState.isExploring) {
+      content = _ExploreSummary(gameState: gameState, trailing: countdown);
+    } else if (gameState.currentChecklistItem case final item?) {
+      content = Row(
+        children: [
+          Text(
+            '${gameState.checklistDone + 1}/${gameState.checklist.length}',
+            style: secondaryStyle,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              item,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontWeight: FontWeight.w600, fontSize: isShortScreen ? 12 : 14),
+            ),
+          ),
+          ?countdown,
+          SemanticIconButton(
+            icon: const Icon(Icons.check_circle_outline),
+            semanticsLabel: 'Checked',
+            onPressed: ref.read(offlineComputerGameControllerProvider.notifier).tickChecklistItem,
+          ),
+        ],
+      );
+    } else {
+      // The checklist is done, or off, and only the think time is left.
+      content = Row(
+        children: [
+          Icon(Icons.hourglass_top, size: 20, color: textShade(context, 0.6)),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Take your time')),
+          ?countdown,
+        ],
+      );
+    }
+
+    return Container(
+      height: isShortScreen ? 48.0 : 60.0,
+      padding: const EdgeInsets.only(left: 12, right: 4),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Align(alignment: Alignment.centerLeft, child: content),
+    );
+  }
+}
+
+/// The line being explored, and what it does to the material compared with where it started.
+class const _ExploreSummary({
+  required final OfflineComputerGameState gameState,
+  final Widget? trailing,
+}) extends StatelessWidget {
+  static const _iconByRole = {
+    Role.queen: LichessIcons.chess_queen,
+    Role.rook: LichessIcons.chess_rook,
+    Role.bishop: LichessIcons.chess_bishop,
+    Role.knight: LichessIcons.chess_knight,
+    Role.pawn: LichessIcons.chess_pawn,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final root = gameState.explorePositions.first;
+    final material = ExploreMaterial.compare(
+      from: root,
+      to: gameState.explorePositions.last,
+      side: gameState.game.playerSide,
+    );
+    final secondaryStyle = TextStyle(fontSize: 12, color: textShade(context, 0.6));
+    final iconColor = textShade(context, 0.7);
+
+    Widget pieces(String label, IMap<Role, int> counts) => Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: Row(
+        mainAxisSize: .min,
+        children: [
+          Text('$label ', style: secondaryStyle),
+          for (final MapEntry(key: role, value: count) in counts.entries)
+            for (var i = 0; i < count; i++) Icon(_iconByRole[role], size: 13, color: iconColor),
+        ],
+      ),
+    );
+
+    final balance = material.balance;
+    final balanceColor = balance > 0
+        ? Colors.lightGreen
+        : balance < 0
+        ? LichessColors.blunder
+        : textShade(context, 0.6);
+
+    return Column(
+      mainAxisSize: .min,
+      crossAxisAlignment: .start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.explore, size: 16, color: iconColor),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                gameState.exploreMoves.isEmpty
+                    ? 'Move pieces for both sides'
+                    : _formatExploreLine(root, gameState.exploreMoves),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+            ?trailing,
+          ],
+        ),
+        const SizedBox(height: 4),
+        if (material.isUnchanged)
+          Text('No material won or lost', style: secondaryStyle)
+        else
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      if (material.taken.isNotEmpty) pieces('Took', material.taken),
+                      if (material.lost.isNotEmpty) pieces('Lost', material.lost),
+                      if (material.promoted.isNotEmpty) pieces('Promoted', material.promoted),
+                      if (material.opponentPromoted.isNotEmpty)
+                        pieces('They promoted', material.opponentPromoted),
+                    ],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(left: 8, right: 8),
+                child: Text(
+                  balance > 0 ? '+$balance' : (balance < 0 ? '$balance' : '='),
+                  style: TextStyle(fontWeight: FontWeight.w600, color: balanceColor),
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// [moves], played from [root], in the usual notation.
+///
+/// Only the last few moves are written once the line gets long, as the card has room for one line.
+String _formatExploreLine(Position root, IList<SanMove> moves) {
+  const maxShownMoves = 6;
+  final start = max(0, moves.length - maxShownMoves);
+  final buffer = StringBuffer(start > 0 ? '… ' : '');
+  for (var i = start; i < moves.length; i++) {
+    final ply = root.ply + i;
+    final moveNumber = ply ~/ 2 + 1;
+    if (ply.isEven) {
+      buffer.write('$moveNumber. ');
+    } else if (i == start) {
+      buffer.write('$moveNumber... ');
+    }
+    buffer.write('${moves[i].san} ');
+  }
+  return buffer.toString().trimRight();
 }
 
 class const _NewGameSheet({
@@ -1189,6 +1422,104 @@ class const _OfflineComputerGameSettingsSheet() extends ConsumerWidget {
             ),
           ],
         ),
+        ListSection(
+          header: const Text('Training'),
+          materialFilledCard: true,
+          children: [
+            SettingsListTile(
+              settingsLabel: const Text('Think time before moving'),
+              settingsValue: _thinkTimeLabel(prefs.thinkTimeSeconds),
+              explanation: 'Applies from your next move',
+              onTap: () => showChoicePicker<int>(
+                context,
+                title: const Text('Think time before moving'),
+                choices: kThinkTimeChoices,
+                selectedItem: prefs.thinkTimeSeconds,
+                labelBuilder: (seconds) => Text(_thinkTimeLabel(seconds)),
+                onSelectedItemChanged: (seconds) {
+                  ref
+                      .read(offlineComputerGamePreferencesProvider.notifier)
+                      .setThinkTimeSeconds(seconds);
+                },
+              ),
+            ),
+            SwitchSettingTile(
+              title: const Text('Checklist before moving'),
+              value: prefs.checklistEnabled,
+              onChanged: (_) {
+                ref.read(offlineComputerGamePreferencesProvider.notifier).toggleChecklistEnabled();
+              },
+            ),
+            SettingsListTile(
+              settingsLabel: const Text('Edit checklist'),
+              settingsValue: '${prefs.checklist.length}',
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (_) => _ChecklistEditorDialog(checklist: prefs.checklist),
+              ),
+            ),
+            SwitchSettingTile(
+              title: const Text('Pause clock while exploring'),
+              value: prefs.pauseClockWhileExploring,
+              onChanged: (_) {
+                ref
+                    .read(offlineComputerGamePreferencesProvider.notifier)
+                    .togglePauseClockWhileExploring();
+              },
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  static String _thinkTimeLabel(int seconds) => seconds == 0 ? 'Off' : '$seconds s';
+}
+
+/// Edits the pre-move checklist, one item per line.
+class const _ChecklistEditorDialog({required final IList<String> checklist})
+    extends ConsumerStatefulWidget {
+  @override
+  ConsumerState<_ChecklistEditorDialog> createState() => _ChecklistEditorDialogState();
+}
+
+class _ChecklistEditorDialogState() extends ConsumerState<_ChecklistEditorDialog> {
+  late final _controller = TextEditingController(text: widget.checklist.join('\n'));
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final items = _controller.text
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toIList();
+    ref.read(offlineComputerGamePreferencesProvider.notifier).setChecklist(items);
+    Navigator.of(context, rootNavigator: true).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Checklist'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        minLines: 4,
+        maxLines: 10,
+        keyboardType: TextInputType.multiline,
+        decoration: const InputDecoration(helperText: 'One item per line'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+          child: Text(context.l10n.cancel),
+        ),
+        TextButton(onPressed: _save, child: Text(context.l10n.save)),
       ],
     );
   }
